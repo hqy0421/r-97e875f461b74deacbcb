@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "jobplane.fullname" . }}-config
+  labels:
+    {{- include "jobplane.labels" . | nindent 4 }}
+data:
+  # Controller configuration
+  HTTP_PORT: {{ .Values.controller.httpPort | quote }}
+  HEARTBEAT_VISIBILITY_EXTENSION: {{ .Values.controller.visibilityExtension | quote }}
+
+  # Worker configuration
+  WORKER_CONCURRENCY: {{ .Values.worker.concurrency | quote }}
+  WORKER_POLL_INTERVAL: {{ .Values.worker.pollInterval | quote }}
+  WORKER_MAX_BACKOFF: {{ .Values.worker.maxBackoff | quote }}
+  WORKER_HEARTBEAT_INTERVAL: {{ .Values.worker.heartbeatInterval | quote }}
+  RUNTIME: {{ .Values.worker.runtime | quote }}
+  RUNTIME_WORKDIR: {{ .Values.worker.runtimeWorkDir | quote }}
+  # Controller URL for worker to report back
+  CONTROLLER_URL: "http://{{ include "jobplane.fullname" . }}-controller:{{ .Values.controller.httpPort }}"
+
+  # Observability
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.observability.otelEndpoint | quote }}
+  OTEL_INSECURE: {{ .Values.observability.otelInsecure | quote }}
