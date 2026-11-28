@@ -14,12 +14,16 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 )
 
 const (
 	containerOutputDir = "/jobplane/output"
+	// LabelExecutionID is the deterministic label used to locate containers left
+	// behind by a previous owner so they can be reaped before a re-run.
+	LabelExecutionID = "jobplane.io/execution-id"
 )
 
 // DockerRuntime implements the Runtime interface using the Docker SDK.
@@ -79,12 +83,21 @@ func (d *DockerRuntime) Start(ctx context.Context, opts StartOptions) (Handle, e
 
 	envVars := mapToEnvList(opts.Env)
 
+	// Deterministic ownership label keyed by execution ID. Container names remain
+	// Docker-generated, but the label makes stale containers discoverable for
+	// reclaim regardless of which worker created them.
+	labels := map[string]string{}
+	if id, ok := opts.Env["JOBPLANE_EXECUTION_ID"]; ok && id != "" {
+		labels[LabelExecutionID] = id
+	}
+
 	// Create Container
 	containerConfig := &container.Config{
-		Image: opts.Image,
-		Cmd:   opts.Command,
-		Env:   envVars,
-		Tty:   true,
+		Image:  opts.Image,
+		Cmd:    opts.Command,
+		Env:    envVars,
+		Tty:    true,
+		Labels: labels,
 	}
 	containerResponse, err := d.client.ContainerCreate(ctx, containerConfig, nil, nil, nil, "")
 	if err != nil {
@@ -157,6 +170,24 @@ func (h *DockerHandle) ResultDir() string {
 func (h *DockerHandle) Cleanup() error {
 	if h.hostWorkDir != "" {
 		return os.RemoveAll(h.hostWorkDir)
+	}
+	return nil
+}
+
+// ReclaimStale finds and force-removes any container still labelled with
+// executionID from a previous attempt. Idempotent: no matching container is fine.
+func (d *DockerRuntime) ReclaimStale(ctx context.Context, executionID string) error {
+	filters := filters.NewArgs(filters.Arg("label", LabelExecutionID+"="+executionID))
+	list, err := d.client.ContainerList(ctx, container.ListOptions{All: true, Filters: filters})
+	if err != nil {
+		return fmt.Errorf("reclaim: list stale containers for %s: %w", executionID, err)
+	}
+	for _, c := range list {
+		err := d.client.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true})
+		if err != nil && !errdefs.IsNotFound(err) {
+			return fmt.Errorf("reclaim: remove stale container %s: %w", c.ID, err)
+		}
+		log.Printf("Reclaimed stale container %s for execution %s", c.ID, executionID)
 	}
 	return nil
 }

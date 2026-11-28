@@ -84,9 +84,28 @@ const (
 	ExecutionStatusPending   ExecutionStatus = "PENDING"
 	ExecutionStatusScheduled ExecutionStatus = "SCHEDULED"
 	ExecutionStatusRunning   ExecutionStatus = "RUNNING"
+	// ExecutionStatusReleasing means the previous owner is draining and the
+	// runtime may still be terminating. The queue row is already eligible for
+	// reclaim, but the new owner must clean up stale runtime resources before
+	// starting the job again.
+	ExecutionStatusReleasing ExecutionStatus = "RELEASING"
 	ExecutionStatusCompleted ExecutionStatus = "SUCCEEDED"
 	ExecutionStatusFailed    ExecutionStatus = "FAILED"
 	ExecutionStatusCancelled ExecutionStatus = "CANCELLED"
+)
+
+// Release reasons recorded on execution_queue.last_release_reason. They let the
+// scheduler distinguish a maintenance-induced reclaim from a visibility-timeout
+// reclaim on the next dequeue.
+const (
+	// ReleaseReasonMaintenance: the owning worker received SIGTERM and either
+	// stopped the runtime or exceeded its drain window. Does NOT consume the
+	// job's business failure budget.
+	ReleaseReasonMaintenance = "MAINTENANCE"
+	// ReleaseReasonVisibilityTimeout: heartbeats stopped while the worker was
+	// still expected to be alive (crash / network partition). Treated as an
+	// infrastructure failure and recorded against the failure budget.
+	ReleaseReasonVisibilityTimeout = "VISIBILITY_TIMEOUT"
 )
 
 const (

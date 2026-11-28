@@ -38,6 +38,8 @@ helm install jobplane ./charts/jobplane \
 | `worker.concurrency` | Jobs per worker | `1` |
 | `worker.runtime` | Runtime type: docker/exec | `exec` |
 | `worker.metricsPort` | Prometheus metrics port | `6162` |
+| `worker.drainTimeout` | Graceful-drain window after SIGTERM | `30s` |
+| `worker.terminationGracePeriodSeconds` | Pod grace period; must exceed drainTimeout | `60` |
 | `worker.resources` | Worker resource limits | See values.yaml |
 | `database.host` | PostgreSQL host | `""` |
 | `database.port` | PostgreSQL port | `5432` |

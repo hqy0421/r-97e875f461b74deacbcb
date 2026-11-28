@@ -19,6 +19,9 @@ spec:
       labels:
         {{- include "jobplane.worker.selectorLabels" . | nindent 8 }}
     spec:
+      # Must exceed worker_drain_timeout so in-flight jobs get their full drain
+      # window before the kubelet force-kills the container.
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds | default 60 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -41,6 +44,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "jobplane.fullname" . }}-secret
                   key: SYSTEM_SECRET
+            # Stable per-pod identity for queue ownership fencing.
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
       {{- with .Values.worker.nodeSelector }}

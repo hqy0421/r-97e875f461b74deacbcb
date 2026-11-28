@@ -517,7 +517,7 @@ func TestProcessItem_InvalidPayload(t *testing.T) {
 	agent := New(&MockRuntime{}, AgentConfig{
 		ControllerURL: server.URL,
 	}, nil)
-	agent.processItem(context.Background(), execID, invalidPayload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: invalidPayload})
 
 	if len(queue.FailCalls) != 1 {
 		t.Fatalf("expected 1 Fail call, got %d", len(queue.FailCalls))
@@ -569,7 +569,7 @@ func TestProcessItem_RuntimeStartError(t *testing.T) {
 	agent := New(mockRuntime, AgentConfig{
 		ControllerURL: server.URL,
 	}, nil)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if len(queue.FailCalls) != 1 {
 		t.Fatalf("expected 1 Fail call, got %d", len(queue.FailCalls))
@@ -625,7 +625,7 @@ func TestProcessItem_WaitError(t *testing.T) {
 	agent := New(mockRuntime, AgentConfig{
 		ControllerURL: server.URL,
 	}, nil)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if len(queue.FailCalls) != 1 {
 		t.Fatalf("expected 1 Fail call, got %d", len(queue.FailCalls))
@@ -696,7 +696,7 @@ func TestProcessItem_Success(t *testing.T) {
 	agent := New(mockRuntime, AgentConfig{
 		ControllerURL: server.URL,
 	}, nil)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if len(queue.CompleteCalls) != 1 {
 		t.Fatalf("expected 1 Complete call, got %d", len(queue.CompleteCalls))
@@ -755,7 +755,7 @@ func TestProcessItem_FailedExitCode(t *testing.T) {
 	agent := New(mockRuntime, AgentConfig{
 		ControllerURL: server.URL,
 	}, nil)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if len(queue.FailCalls) != 1 {
 		t.Fatalf("expected 1 Fail call, got %d", len(queue.FailCalls))
@@ -814,7 +814,7 @@ func TestProcessItem_FailedWithError(t *testing.T) {
 	agent := New(mockRuntime, AgentConfig{
 		ControllerURL: server.URL,
 	}, nil)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if len(queue.FailCalls) != 1 {
 		t.Fatalf("expected 1 Fail call, got %d", len(queue.FailCalls))
@@ -896,7 +896,7 @@ func TestProcessItem_Timeout(t *testing.T) {
 	}, nil)
 
 	start := time.Now()
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 	elapsed := time.Since(start)
 
 	// Should complete around 1 second (the timeout)
@@ -946,7 +946,7 @@ func TestProcessItem_TimeoutUsesJobDefault(t *testing.T) {
 	}
 
 	agent := setupTestAgent(t, mockRuntime)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if capturedTimeout != customTimeout {
 		t.Errorf("expected timeout=%d passed to runtime, got %d", customTimeout, capturedTimeout)
@@ -978,7 +978,7 @@ func TestProcessItem_DefaultTimeoutWhenNotSet(t *testing.T) {
 	}
 
 	agent := setupTestAgent(t, mockRuntime)
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	if !hasDeadline {
 		t.Error("expected context to have a deadline (default timeout)")
@@ -1139,7 +1139,7 @@ func TestHeartbeat_RefreshesVisibilityDuringLongJob(t *testing.T) {
 		ControllerURL:     server.URL,
 	}, nil)
 
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	// Heartbeat should have been called at least once (150ms job / 50ms interval = ~2 calls)
 	count := atomic.LoadInt32(&heartbeatCount)
@@ -1191,7 +1191,7 @@ func TestHeartbeat_StopsWhenJobCompletes(t *testing.T) {
 		ControllerURL:     server.URL,
 	}, nil)
 
-	agent.processItem(context.Background(), execID, payload)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: execID, Payload: payload})
 
 	// Wait a bit to ensure no delayed heartbeat
 	time.Sleep(50 * time.Millisecond)
@@ -1227,7 +1227,7 @@ func TestProcessItem_Metrics(t *testing.T) {
 	payloadBytes, _ := json.Marshal(job)
 
 	// Run ProcessItem directly (bypassing the loop)
-	agent.processItem(context.Background(), uuid.New(), payloadBytes)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: uuid.New(), Payload: payloadBytes})
 
 	// Collect Metrics
 	var rm metricdata.ResourceMetrics
@@ -1325,7 +1325,7 @@ func TestProcessItem_Metrics_Failure(t *testing.T) {
 	job := store.Job{ID: uuid.New(), Name: "failing-job", Image: "img", TenantID: uuid.New()}
 	payloadBytes, _ := json.Marshal(job)
 
-	agent.processItem(context.Background(), uuid.New(), payloadBytes)
+	agent.processItem(context.Background(), api.DequeuedExecution{ExecutionID: uuid.New(), Payload: payloadBytes})
 
 	// Collect Metrics
 	var rm metricdata.ResourceMetrics

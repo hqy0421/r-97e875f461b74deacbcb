@@ -72,15 +72,18 @@ func main() {
 	}
 
 	agent := worker.New(rt, worker.AgentConfig{
+		ID:                cfg.WorkerID,
 		Concurrency:       cfg.WorkerConcurrency,
 		PollInterval:      cfg.WorkerPollInterval,
 		ControllerURL:     cfg.ControllerURL,
 		MaxBackoff:        cfg.WorkerMaxBackoff,
 		HeartbeatInterval: cfg.WorkerHeartbeatInterval,
+		DrainTimeout:      cfg.WorkerDrainTimeout,
 		SystemSecret:      cfg.SystemSecret,
 	}, nil)
 
-	log.Printf("Worker started with concurrency %d", cfg.WorkerConcurrency)
+	log.Printf("Worker %s started with concurrency %d, drain timeout %v",
+		agent.WorkerID(), cfg.WorkerConcurrency, cfg.WorkerDrainTimeout)
 	go agent.Run(ctx)
 
 	// Metrics
@@ -104,12 +107,20 @@ func main() {
 		}
 	}()
 
-	quit := make(chan os.Signal, 1)
+	quit := make(chan os.Signal, 2)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Println("Shutting down worker...")
+	log.Println("Shutting down worker... (send signal again to force exit)")
 	cancel()
+
+	// A second signal bypasses the drain window and exits immediately. In-flight
+	// executions are then reclaimed by other workers once visibility expires.
+	go func() {
+		<-quit
+		log.Println("Force exit requested")
+		os.Exit(1)
+	}()
 
 	<-agent.Done()
 }

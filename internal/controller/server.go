@@ -59,6 +59,7 @@ func New(addr string, store handlers.StoreFactory, config *config.Config, metric
 	mux.Handle("POST /internal/executions/dequeue", internalAuth(http.HandlerFunc(h.InternalDequeue)))
 	mux.Handle("PUT /internal/executions/{id}/heartbeat", internalAuth(http.HandlerFunc(h.InternalHeartbeat)))
 	mux.Handle("PUT /internal/executions/{id}/result", internalAuth(http.HandlerFunc(h.InternalUpdateResult)))
+	mux.Handle("POST /internal/executions/{id}/release", internalAuth(http.HandlerFunc(h.InternalRelease)))
 	mux.Handle("POST /internal/executions/{id}/logs", internalAuth(http.HandlerFunc(h.InternalAddLogs)))
 
 	// Metrics Endpoint

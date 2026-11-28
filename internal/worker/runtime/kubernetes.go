@@ -8,10 +8,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -93,8 +95,10 @@ func NewKubernetesRuntime(cfg KubernetesConfig) (*KubernetesRuntime, error) {
 
 // Start implements Runtime.Start by creating a Kubernetes Job.
 func (k *KubernetesRuntime) Start(ctx context.Context, opts StartOptions) (Handle, error) {
-	// Generate unique job name
-	jobName := fmt.Sprintf("jobplane-%d", time.Now().UnixNano())
+	// Deterministic, DNS-1123-safe job name keyed by execution ID so a reclaiming
+	// worker can locate and remove a stale job without guessing its old name.
+	executionID := opts.Env["JOBPLANE_EXECUTION_ID"]
+	jobName := k8sJobName(executionID)
 
 	// Build environment variables
 	var envVars []corev1.EnvVar
@@ -118,6 +122,7 @@ func (k *KubernetesRuntime) Start(ctx context.Context, opts StartOptions) (Handl
 			Namespace: k.config.Namespace,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "jobplane",
+				LabelExecutionID:               executionID,
 			},
 		},
 		Spec: batchv1.JobSpec{
@@ -253,6 +258,33 @@ func (h *KubernetesHandle) Stop(ctx context.Context) error {
 	}
 	log.Printf("Deleted Kubernetes Job %s", h.jobName)
 	return nil
+}
+
+// ReclaimStale deletes any Job previously created for executionID. It is
+// idempotent: a missing job is treated as success.
+func (k *KubernetesRuntime) ReclaimStale(ctx context.Context, executionID string) error {
+	jobName := k8sJobName(executionID)
+	propagation := metav1.DeletePropagationForeground
+	err := k.clientset.BatchV1().Jobs(k.config.Namespace).Delete(ctx, jobName, metav1.DeleteOptions{
+		PropagationPolicy: &propagation,
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("reclaim: delete stale job %s: %w", jobName, err)
+	}
+	log.Printf("Reclaimed stale Kubernetes Job %s for execution %s", jobName, executionID)
+	return nil
+}
+
+// k8sJobName builds a deterministic, DNS-1123-compliant Job name from an
+// execution UUID. Kubernetes names are limited to 63 lowercase alphanumeric or
+// '-' characters; UUIDs already satisfy the charset, so a fixed prefix suffices.
+func k8sJobName(executionID string) string {
+	const prefix = "jobplane-"
+	name := prefix + strings.ToLower(executionID)
+	if len(name) > 63 {
+		name = name[:63]
+	}
+	return name
 }
 
 // StreamLogs returns a reader for the job's pod logs.

@@ -32,6 +32,17 @@ worker_max_backoff: "30s"
 # Env: WORKER_HEARTBEAT_INTERVAL
 worker_heartbeat_interval: "2m"
 
+# Stable identity of this worker instance, used for queue ownership fencing.
+# Leave unset to auto-generate one at startup.
+# Env: WORKER_ID
+# worker_id: "worker-a1b2c3"
+
+# How long SIGTERM waits for in-flight executions to finish before they are
+# stopped and released for another worker to reclaim. Maintenance releases do
+# NOT consume the job's business failure budget.
+# Env: WORKER_DRAIN_TIMEOUT
+worker_drain_timeout: "30s"
+
 # How long to extend visibility timeout on each heartbeat
 # Env: HEARTBEAT_VISIBILITY_EXTENSION
 heartbeat_visibility_extension: "5m"

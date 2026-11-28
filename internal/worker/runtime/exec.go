@@ -27,11 +27,12 @@ type ExecRuntime struct {
 
 // ExecHandle represents a running process execution.
 type ExecHandle struct {
-	cmd      *exec.Cmd
-	stdout   io.ReadCloser
-	stderr   io.ReadCloser
-	combined *combinedReader
-	workDir  string // Per-execution directory path
+	cmd         *exec.Cmd
+	stdout      io.ReadCloser
+	stderr      io.ReadCloser
+	combined    *combinedReader
+	workDir     string // Per-execution directory path
+	executionID string // Deterministic key for this execution
 }
 
 // combinedReader combines stdout and stderr into a single reader.
@@ -106,6 +107,10 @@ func (e *ExecRuntime) Start(ctx context.Context, opts StartOptions) (Handle, err
 	cmd := exec.CommandContext(ctx, opts.Command[0], opts.Command[1:]...)
 	cmd.Dir = workDir
 
+	// Run the child in its own process group so a reclaim/drain can signal the
+	// whole group deterministically by execution ID rather than racing on PIDs.
+	cmd.SysProcAttr = sysProcAttrSetpgid()
+
 	// Set up environment: inherit from host and add opts.Env
 	cmd.Env = os.Environ()
 	for k, v := range opts.Env {
@@ -134,19 +139,53 @@ func (e *ExecRuntime) Start(ctx context.Context, opts StartOptions) (Handle, err
 		return nil, fmt.Errorf("failed to start process: %w", err)
 	}
 
+	// Track the live process by execution ID so a reclaiming worker in the same
+	// process can terminate it. The registry is process-local; cross-worker
+	// reaping relies on the process group and the deterministic work directory.
+	registerExecProcess(execID, cmd)
+
 	return &ExecHandle{
-		cmd:      cmd,
-		stdout:   stdout,
-		stderr:   stderr,
-		combined: newCombinedReader(stdout, stderr),
-		workDir:  workDir,
+		cmd:         cmd,
+		stdout:      stdout,
+		stderr:      stderr,
+		combined:    newCombinedReader(stdout, stderr),
+		workDir:     workDir,
+		executionID: execID,
 	}, nil
+}
+
+// ReclaimStale terminates any still-running process previously started for
+// executionID in this worker process and removes its work directory. It is
+// idempotent: a missing process or directory is not an error.
+func (e *ExecRuntime) ReclaimStale(ctx context.Context, executionID string) error {
+	if cmd, ok := takeExecProcess(executionID); ok && cmd.Process != nil {
+		// Negative PID signals the whole process group created via setpgid.
+		if err := signalProcessGroup(cmd.Process.Pid, syscall.SIGTERM); err != nil &&
+			!errors.Is(err, os.ErrProcessDone) {
+			// Fall back to killing the single process if group signalling fails.
+			_ = cmd.Process.Kill()
+		}
+		// Reap without blocking the reclaim path.
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+		case <-ctx.Done():
+			_ = signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}
+	// The work directory is deterministic: {WorkDir}/{executionID}.
+	return os.RemoveAll(filepath.Join(e.WorkDir, executionID))
 }
 
 // Wait blocks until the process completes and returns the exit result.
 func (h *ExecHandle) Wait(ctx context.Context) (ExitResult, error) {
 	// Wait for the process to complete
 	err := h.cmd.Wait()
+	unregisterExecProcess(h.executionID, h.cmd)
 
 	if err != nil {
 		// Check for context cancellation (timeout)

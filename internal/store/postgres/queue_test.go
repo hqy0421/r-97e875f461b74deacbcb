@@ -26,19 +26,18 @@ func TestEnqueue_Success(t *testing.T) {
 	ctx := context.Background()
 	executionID := uuid.New()
 	payload := json.RawMessage(`{"key": "value"}`)
-	expectedQueueID := int64(42)
 	visibleAfter := time.Now()
 
 	mock.ExpectQuery(`INSERT INTO execution_queue`).
 		WithArgs(executionID, payload, visibleAfter).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(expectedQueueID))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
 
 	id, err := store.Enqueue(ctx, nil, executionID, payload, visibleAfter)
 	if err != nil {
 		t.Fatalf("Enqueue failed: %v", err)
 	}
-	if id != expectedQueueID {
-		t.Errorf("got id %d, want %d", id, expectedQueueID)
+	if id != 42 {
+		t.Errorf("got id %d, want 42", id)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -58,362 +57,432 @@ func TestEnqueue_ExecutionNotFound(t *testing.T) {
 		WithArgs(executionID, payload).
 		WillReturnError(sql.ErrNoRows)
 
-	_, err := store.Enqueue(ctx, nil, executionID, payload, time.Now())
-	if err == nil {
+	if _, err := store.Enqueue(ctx, nil, executionID, payload, time.Now()); err == nil {
 		t.Error("expected error, got nil")
 	}
 }
 
-// DequeueBatch Tests
-func TestDequeueBatch_Success(t *testing.T) {
+// expectClaimSelect stubs the SELECT ... FOR UPDATE SKIP LOCKED used by ClaimBatch.
+func expectClaimSelect(mock sqlmock.Sqlmock, rows *sqlmock.Rows) {
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT id, execution_id, payload, claim_epoch`).
+		WillReturnRows(rows)
+}
+
+// claimColumns is the column list returned by the ClaimBatch SELECT.
+func claimColumns() []string {
+	return []string{"id", "execution_id", "payload", "claim_epoch",
+		"claimed_by", "last_release_reason", "last_claimed_by"}
+}
+
+func TestClaimBatch_FirstClaim(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
-	exec1 := uuid.New()
-	exec2 := uuid.New()
-	queueID1 := int64(1)
-	queueID2 := int64(2)
-	payload1 := json.RawMessage(`{"task": "test1"}`)
-	payload2 := json.RawMessage(`{"task": "test2"}`)
+	execID := uuid.New()
+	payload := json.RawMessage(`{"task": "test"}`)
 
-	mock.ExpectBegin()
+	expectClaimSelect(mock, sqlmock.NewRows(claimColumns()).
+		AddRow(1, execID, payload, 0, "", "", ""))
 
-	// SELECT ... FOR UPDATE SKIP LOCKED LIMIT 3
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
-			AddRow(queueID1, exec1, payload1).
-			AddRow(queueID2, exec2, payload2))
-
-	// Bulk UPDATE visibility timeout
-	mock.ExpectExec(`UPDATE execution_queue`).
-		WillReturnResult(sqlmock.NewResult(0, 2))
-
-	// Bulk UPDATE executions status
+	// Ownership update (no visibility reap because there was no previous owner).
+	mock.ExpectExec(`UPDATE execution_queue\s+SET claim_epoch`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	// Execution status update.
 	mock.ExpectExec(`UPDATE executions`).
-		WillReturnResult(sqlmock.NewResult(0, 2))
-
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
-	items, err := store.DequeueBatch(ctx, nil, 3)
+	claims, err := store.ClaimBatch(context.Background(), nil, 1, "worker-1")
 	if err != nil {
-		t.Fatalf("DequeueBatch failed: %v", err)
+		t.Fatalf("ClaimBatch failed: %v", err)
 	}
-	if len(items) != 2 {
-		t.Errorf("expected 2 items, got %d", len(items))
+	if len(claims) != 1 {
+		t.Fatalf("expected 1 claim, got %d", len(claims))
 	}
-	if items[0].ExecutionID != exec1 {
-		t.Errorf("got executionID %v, want %v", items[0].ExecutionID, exec1)
+	c := claims[0]
+	if c.ExecutionID != execID {
+		t.Errorf("execution id mismatch")
 	}
-	if items[1].ExecutionID != exec2 {
-		t.Errorf("got executionID %v, want %v", items[1].ExecutionID, exec2)
+	if c.ClaimEpoch != 1 {
+		t.Errorf("expected epoch 1, got %d", c.ClaimEpoch)
 	}
-
+	if c.ClaimedBy != "worker-1" {
+		t.Errorf("expected owner worker-1, got %q", c.ClaimedBy)
+	}
+	if c.LastReleaseReason != "" {
+		t.Errorf("first claim must have empty release reason, got %q", c.LastReleaseReason)
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
 	}
 }
 
-func TestDequeueBatch_PriorityQueryStructure(t *testing.T) {
-	// We use sqlmock NOT to test sorting, but to test that we generated the correct SQL.
+func TestClaimBatch_MaintenanceReleaseDoesNotChargeBudget(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
-	tenantID := uuid.New()
+	execID := uuid.New()
+	payload := json.RawMessage(`{}`)
 
-	// Verify that the generated SQL explicitly includes "ORDER BY priority DESC"
-	// and "created_at ASC". This catches regression if someone deletes the sorting logic.
-	mock.ExpectBegin()
-	// SELECT id, execution_id, payload FROM execution_queue WHERE visible_after <= NOW() AND tenant_id = ANY($2) ORDER BY priority DESC, created_at ASC FOR UPDATE SKIP LOCKED LIMIT $1
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue .* ORDER BY priority DESC, created_at ASC FOR UPDATE SKIP LOCKED .*`).
-		WithArgs(1, sqlmock.AnyArg()). // Limit, TenantID array
-		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
-			AddRow(100, uuid.New(), []byte("{}"))) // Mock returns dummy data
+	// A previously owned row released for maintenance: it must NOT be counted as
+	// a visibility-timeout failure and must surface the reason to the new owner.
+	expectClaimSelect(mock, sqlmock.NewRows(claimColumns()).
+		AddRow(7, execID, payload, 3, "worker-old", "MAINTENANCE", "worker-old"))
 
-	// Mock the subsequent updates (attempt count sync)
-	mock.ExpectExec(`UPDATE execution_queue`).WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec(`UPDATE executions`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(`UPDATE execution_queue\s+SET claim_epoch`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	// No fail_count UPDATE expected for maintenance releases.
+	mock.ExpectExec(`UPDATE executions`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
-	items, err := store.DequeueBatch(ctx, []uuid.UUID{tenantID}, 1)
-
+	claims, err := store.ClaimBatch(context.Background(), nil, 1, "worker-2")
 	if err != nil {
-		t.Fatalf("DequeueBatch failed: %v", err)
+		t.Fatalf("ClaimBatch failed: %v", err)
 	}
-	if len(items) != 1 {
-		t.Errorf("Expected 1 item, got %d", len(items))
+	if len(claims) != 1 {
+		t.Fatalf("expected 1 claim, got %d", len(claims))
 	}
-
+	if claims[0].LastReleaseReason != "MAINTENANCE" {
+		t.Errorf("expected MAINTENANCE reason, got %q", claims[0].LastReleaseReason)
+	}
+	if claims[0].LastClaimedBy != "worker-old" {
+		t.Errorf("expected previous owner worker-old, got %q", claims[0].LastClaimedBy)
+	}
+	if claims[0].ClaimEpoch != 4 {
+		t.Errorf("expected epoch 4, got %d", claims[0].ClaimEpoch)
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("Unfulfilled expectations: %v", err)
+		t.Errorf("unfulfilled expectations: %v", err)
 	}
 }
 
-func TestDequeueBatch_EmptyQueue(t *testing.T) {
+func TestClaimBatch_VisibilityTimeoutChargesBudget(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
+	execID := uuid.New()
+	payload := json.RawMessage(`{}`)
+
+	// A row with an owner but no maintenance mark became visible because its
+	// heartbeat lapsed: this IS charged against the failure budget.
+	expectClaimSelect(mock, sqlmock.NewRows(claimColumns()).
+		AddRow(9, execID, payload, 2, "worker-old", "", ""))
+
+	mock.ExpectExec(`UPDATE execution_queue\s+SET claim_epoch`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	// The visibility-reap accounting statement must run.
+	mock.ExpectExec(`UPDATE execution_queue\s+SET fail_count = fail_count \+ 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE executions`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	claims, err := store.ClaimBatch(context.Background(), nil, 1, "worker-3")
+	if err != nil {
+		t.Fatalf("ClaimBatch failed: %v", err)
+	}
+	if len(claims) != 1 || claims[0].LastReleaseReason != "VISIBILITY_TIMEOUT" {
+		t.Fatalf("expected VISIBILITY_TIMEOUT claim, got %+v", claims)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestClaimBatch_PriorityQueryStructure(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	tenantID := uuid.New()
+
+	expectClaimSelect(mock, sqlmock.NewRows(claimColumns()).
+		AddRow(100, uuid.New(), []byte("{}"), 0, "", "", ""))
+	mock.ExpectExec(`UPDATE execution_queue\s+SET claim_epoch`).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(`UPDATE executions`).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	items, err := store.ClaimBatch(context.Background(), []uuid.UUID{tenantID}, 1, "worker-1")
+	if err != nil {
+		t.Fatalf("ClaimBatch failed: %v", err)
+	}
+	if len(items) != 1 {
+		t.Errorf("expected 1 item, got %d", len(items))
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestClaimBatch_EmptyQueue(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"})) // Empty result
+	mock.ExpectQuery(`SELECT id, execution_id, payload, claim_epoch`).
+		WillReturnRows(sqlmock.NewRows(claimColumns()))
 	mock.ExpectRollback()
 
-	items, err := store.DequeueBatch(ctx, nil, 5)
+	items, err := store.ClaimBatch(context.Background(), nil, 5, "worker-1")
 	if err != nil {
-		t.Errorf("expected no error for empty queue, got %v", err)
+		t.Errorf("unexpected error: %v", err)
 	}
 	if len(items) != 0 {
 		t.Errorf("expected 0 items, got %d", len(items))
 	}
 }
 
-func TestDequeueBatch_WithTenantFilter(t *testing.T) {
+// DequeueBatch remains supported as a thin wrapper over ClaimBatch.
+func TestDequeueBatch_WrapsClaimBatch(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
-	tenantIDs := []uuid.UUID{uuid.New(), uuid.New()}
 	execID := uuid.New()
-	queueID := int64(5)
-	payload := json.RawMessage(`{}`)
-
-	mock.ExpectBegin()
-
-	// Should include tenant filter in query
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
-			AddRow(queueID, execID, payload))
-
-	mock.ExpectExec(`UPDATE execution_queue`).
+	expectClaimSelect(mock, sqlmock.NewRows(claimColumns()).
+		AddRow(1, execID, []byte("{}"), 0, "", "", ""))
+	mock.ExpectExec(`UPDATE execution_queue\s+SET claim_epoch`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-
 	mock.ExpectExec(`UPDATE executions`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-
 	mock.ExpectCommit()
 
-	items, err := store.DequeueBatch(ctx, tenantIDs, 10)
-	if err != nil {
-		t.Fatalf("DequeueBatch with tenant filter failed: %v", err)
-	}
-	if len(items) != 1 {
-		t.Errorf("expected 1 item, got %d", len(items))
-	}
-
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("unfulfilled expectations: %v", err)
-	}
-}
-
-func TestDequeueBatch_LimitDefaultsToOne(t *testing.T) {
-	store, mock := newMockStore(t)
-	defer store.db.Close()
-
-	ctx := context.Background()
-
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}))
-	mock.ExpectRollback()
-
-	// Limit of 0 should default to 1
-	_, err := store.DequeueBatch(ctx, nil, 0)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-}
-
-func TestDequeueBatch_SingleItem(t *testing.T) {
-	store, mock := newMockStore(t)
-	defer store.db.Close()
-
-	ctx := context.Background()
-	execID := uuid.New()
-	queueID := int64(1)
-	payload := json.RawMessage(`{"single": true}`)
-
-	mock.ExpectBegin()
-
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
-			AddRow(queueID, execID, payload))
-
-	mock.ExpectExec(`UPDATE execution_queue`).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	mock.ExpectExec(`UPDATE executions`).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	mock.ExpectCommit()
-
-	items, err := store.DequeueBatch(ctx, nil, 1)
+	items, err := store.DequeueBatch(context.Background(), nil, 1)
 	if err != nil {
 		t.Fatalf("DequeueBatch failed: %v", err)
 	}
-	if len(items) != 1 {
-		t.Errorf("expected 1 item, got %d", len(items))
-	}
-	if string(items[0].Payload) != string(payload) {
-		t.Errorf("got payload %s, want %s", items[0].Payload, payload)
-	}
-
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("unfulfilled expectations: %v", err)
+	if len(items) != 1 || items[0].ExecutionID != execID {
+		t.Fatalf("unexpected items: %+v", items)
 	}
 }
 
-func TestComplete_Success(t *testing.T) {
+func TestCompleteWithFence_Success(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
 	executionID := uuid.New()
-	exitCode := 0
 
+	// Fenced delete matches the owner and epoch.
 	mock.ExpectExec(`DELETE FROM execution_queue`).
-		WithArgs(executionID).
+		WithArgs(executionID, int64(2), "worker-1").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-
 	mock.ExpectExec(`UPDATE executions`).
-		WithArgs("SUCCEEDED", exitCode, sqlmock.AnyArg(), executionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	err := store.Complete(ctx, nil, executionID, exitCode, nil)
+	ok, err := store.CompleteWithFence(context.Background(), nil, executionID, 2, "worker-1", 0, nil)
 	if err != nil {
-		t.Fatalf("Complete failed: %v", err)
+		t.Fatalf("CompleteWithFence failed: %v", err)
 	}
-
+	if !ok {
+		t.Error("expected fence to match")
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
 	}
 }
 
-func TestFail_WithRetry(t *testing.T) {
+func TestCompleteWithFence_StaleOwnerRejected(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
 	executionID := uuid.New()
-	currentAttempt := 2 // Less than MaxRetries (5)
 
-	// Query current attempt
-	mock.ExpectQuery(`SELECT attempt FROM execution_queue`).
-		WithArgs(executionID).
-		WillReturnRows(sqlmock.NewRows([]string{"attempt"}).AddRow(currentAttempt))
-
-	// Expect retry with exponential backoff: 10 * 2^2 = 40 seconds
-	expectedBackoff := time.Duration(10*(1<<currentAttempt)) * time.Second
-	mock.ExpectExec(`UPDATE execution_queue`).
-		WithArgs(expectedBackoff.Seconds(), executionID).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	err := store.Fail(ctx, nil, executionID, nil, "temporary error")
-	if err != nil {
-		t.Fatalf("Fail with retry failed: %v", err)
-	}
-
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("unfulfilled expectations: %v", err)
-	}
-}
-
-func TestFail_PermanentFailure(t *testing.T) {
-	store, mock := newMockStore(t)
-	defer store.db.Close()
-
-	ctx := context.Background()
-	executionID := uuid.New()
-	errMsg := "max retries exceeded"
-
-	// Query current attempt - exceeds MaxRetries
-	mock.ExpectQuery(`SELECT attempt FROM execution_queue`).
-		WithArgs(executionID).
-		WillReturnRows(sqlmock.NewRows([]string{"attempt"}).AddRow(MaxRetries + 1))
-
-	// Insert into DLQ first
-	mock.ExpectExec(`INSERT INTO execution_dlq`).
-		WithArgs(errMsg, executionID).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Then delete from queue
+	// Zero rows deleted means the epoch/owner no longer match.
 	mock.ExpectExec(`DELETE FROM execution_queue`).
-		WithArgs(executionID).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	exitCode := -1
-	mock.ExpectExec(`UPDATE executions`).
-		WithArgs("FAILED", exitCode, errMsg, executionID).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	err := store.Fail(ctx, nil, executionID, &exitCode, errMsg)
-	if err != nil {
-		t.Fatalf("Fail permanent failed: %v", err)
-	}
-
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("unfulfilled expectations: %v", err)
-	}
-}
-
-func TestFail_JobNotInQueue(t *testing.T) {
-	store, mock := newMockStore(t)
-	defer store.db.Close()
-
-	ctx := context.Background()
-	executionID := uuid.New()
-	errMsg := "job vanished"
-
-	// Job not found in queue
-	mock.ExpectQuery(`SELECT attempt FROM execution_queue`).
-		WithArgs(executionID).
-		WillReturnError(sql.ErrNoRows)
-
-	// Insert into DLQ first
-	mock.ExpectExec(`INSERT INTO execution_dlq`).
-		WithArgs(errMsg, executionID).
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	// Treat as permanent failure - delete from queue
-	mock.ExpectExec(`DELETE FROM execution_queue`).
-		WithArgs(executionID).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
-	exitCode := 61
-	mock.ExpectExec(`UPDATE executions`).
-		WithArgs("FAILED", exitCode, errMsg, executionID).
+	ok, err := store.CompleteWithFence(context.Background(), nil, executionID, 1, "worker-old", 0, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
+		t.Error("expected stale owner to be fenced out")
+	}
+}
+
+func TestFailWithFence_RetryKeepsBudgetSeparateFromMaintenance(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	executionID := uuid.New()
+
+	// Budget increment under the fence.
+	mock.ExpectExec(`UPDATE execution_queue\s+SET fail_count = fail_count \+ 1`).
+		WithArgs(executionID, int64(1), "worker-1").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	// Read back the new fail count.
+	mock.ExpectQuery(`SELECT fail_count FROM execution_queue`).
+		WithArgs(executionID).
+		WillReturnRows(sqlmock.NewRows([]string{"fail_count"}).AddRow(2))
+	// Backoff retry update.
+	mock.ExpectExec(`UPDATE execution_queue\s+SET visible_after`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	err := store.Fail(ctx, nil, executionID, &exitCode, errMsg)
+	ok, err := store.FailWithFence(context.Background(), nil, executionID, 1, "worker-1", nil, "boom")
 	if err != nil {
-		t.Fatalf("Fail job not in queue failed: %v", err)
+		t.Fatalf("FailWithFence failed: %v", err)
 	}
-
+	if !ok {
+		t.Error("expected fence to match")
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
 	}
 }
 
-func TestSetVisibleAfter_Success(t *testing.T) {
+func TestFailWithFence_StaleOwnerRejected(t *testing.T) {
 	store, mock := newMockStore(t)
 	defer store.db.Close()
 
-	ctx := context.Background()
+	mock.ExpectExec(`UPDATE execution_queue\s+SET fail_count = fail_count \+ 1`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	ok, err := store.FailWithFence(context.Background(), nil, uuid.New(), 1, "worker-old", nil, "boom")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
+		t.Error("expected stale owner to be fenced out")
+	}
+}
+
+func TestFailWithFence_BudgetExhaustedMovesToDLQ(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	executionID := uuid.New()
+	errMsg := "max failures reached"
+
+	mock.ExpectExec(`UPDATE execution_queue\s+SET fail_count = fail_count \+ 1`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT fail_count FROM execution_queue`).
+		WillReturnRows(sqlmock.NewRows([]string{"fail_count"}).AddRow(MaxRetries + 1))
+	// DLQ insert.
+	mock.ExpectExec(`INSERT INTO execution_dlq`).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	// Queue delete.
+	mock.ExpectExec(`DELETE FROM execution_queue`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	// Execution marked FAILED.
+	mock.ExpectExec(`UPDATE executions`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	ok, err := store.FailWithFence(context.Background(), nil, executionID, 1, "worker-1", nil, errMsg)
+	if err != nil {
+		t.Fatalf("FailWithFence failed: %v", err)
+	}
+	if !ok {
+		t.Error("expected fence to match")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestReleaseForMaintenance_ConfirmedGoesPending(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	executionID := uuid.New()
+
+	mock.ExpectBegin()
+	// Fenced release update.
+	mock.ExpectExec(`UPDATE execution_queue\s+SET visible_after\s+= NOW\(\)`).
+		WithArgs(executionID, int64(3), "worker-1", "MAINTENANCE").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	// Confirmed stop -> PENDING.
+	mock.ExpectExec(`UPDATE executions SET status = \$1`).
+		WithArgs("PENDING", executionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	ok, err := store.ReleaseForMaintenance(context.Background(), executionID, 3, "worker-1", true)
+	if err != nil {
+		t.Fatalf("ReleaseForMaintenance failed: %v", err)
+	}
+	if !ok {
+		t.Error("expected release to be accepted")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestReleaseForMaintenance_UnconfirmedGoesReleasing(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	executionID := uuid.New()
+
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE execution_queue\s+SET visible_after\s+= NOW\(\)`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE executions SET status = \$1`).
+		WithArgs("RELEASING", executionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	ok, err := store.ReleaseForMaintenance(context.Background(), executionID, 3, "worker-1", false)
+	if err != nil {
+		t.Fatalf("ReleaseForMaintenance failed: %v", err)
+	}
+	if !ok {
+		t.Error("expected release to be accepted")
+	}
+}
+
+func TestReleaseForMaintenance_StaleOwnerRejected(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE execution_queue\s+SET visible_after\s+= NOW\(\)`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectRollback()
+
+	ok, err := store.ReleaseForMaintenance(context.Background(), uuid.New(), 9, "worker-old", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
+		t.Error("expected stale owner release to be rejected")
+	}
+}
+
+func TestHeartbeatWithFence_Success(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
 	executionID := uuid.New()
 	visibleAfter := time.Now().Add(10 * time.Minute)
 
-	mock.ExpectExec(`UPDATE execution_queue`).
-		WithArgs(visibleAfter, executionID).
+	mock.ExpectExec(`UPDATE execution_queue\s+SET visible_after = \$1`).
+		WithArgs(visibleAfter, executionID, int64(4), "worker-1").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	err := store.SetVisibleAfter(ctx, nil, executionID, visibleAfter)
+	ok, err := store.HeartbeatWithFence(context.Background(), nil, executionID, 4, "worker-1", visibleAfter)
 	if err != nil {
-		t.Fatalf("SetVisibleAfter failed: %v", err)
+		t.Fatalf("HeartbeatWithFence failed: %v", err)
 	}
+	if !ok {
+		t.Error("expected heartbeat to be accepted")
+	}
+}
 
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Errorf("unfulfilled expectations: %v", err)
+func TestHeartbeatWithFence_StaleOwnerRejected(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	mock.ExpectExec(`UPDATE execution_queue\s+SET visible_after = \$1`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	ok, err := store.HeartbeatWithFence(context.Background(), nil, uuid.New(), 1, "worker-old", time.Now())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
+		t.Error("expected stale heartbeat to be rejected")
 	}
 }

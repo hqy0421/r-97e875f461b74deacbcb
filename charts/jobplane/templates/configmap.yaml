@@ -14,6 +14,9 @@ data:
   WORKER_POLL_INTERVAL: {{ .Values.worker.pollInterval | quote }}
   WORKER_MAX_BACKOFF: {{ .Values.worker.maxBackoff | quote }}
   WORKER_HEARTBEAT_INTERVAL: {{ .Values.worker.heartbeatInterval | quote }}
+  # Bounded graceful-drain window on SIGTERM; must stay below
+  # worker.terminationGracePeriodSeconds so the kubelet does not force-kill first.
+  WORKER_DRAIN_TIMEOUT: {{ .Values.worker.drainTimeout | quote }}
   RUNTIME: {{ .Values.worker.runtime | quote }}
   RUNTIME_WORKDIR: {{ .Values.worker.runtimeWorkDir | quote }}
   # Controller URL for worker to report back

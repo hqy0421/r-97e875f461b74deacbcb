@@ -38,6 +38,14 @@ type Config struct {
 	// Heartbeat interval during job execution
 	WorkerHeartbeatInterval time.Duration `mapstructure:"worker_heartbeat_interval"`
 
+	// WorkerID uniquely identifies this worker instance for queue ownership
+	// fencing. Optional: when empty, a random ID is generated at startup.
+	WorkerID string `mapstructure:"worker_id"`
+
+	// WorkerDrainTimeout bounds how long SIGTERM waits for in-flight executions
+	// to finish before they are stopped and released for reclaim.
+	WorkerDrainTimeout time.Duration `mapstructure:"worker_drain_timeout"`
+
 	// Runtime type: "docker" (default), "exec", or "kubernetes"
 	Runtime string `mapstructure:"runtime"`
 
@@ -68,6 +76,7 @@ func Load(configPath string) (*Config, error) {
 	v.SetDefault("worker_poll_interval", "1s")
 	v.SetDefault("worker_max_backoff", "30s")
 	v.SetDefault("worker_heartbeat_interval", "2m")
+	v.SetDefault("worker_drain_timeout", "30s")
 	v.SetDefault("runtime", "docker")
 	v.SetDefault("otel_endpoint", "localhost:4317")
 	v.SetDefault("otel_insecure", false)
@@ -102,6 +111,8 @@ func Load(configPath string) (*Config, error) {
 	_ = v.BindEnv("worker_poll_interval", "WORKER_POLL_INTERVAL")
 	_ = v.BindEnv("worker_max_backoff", "WORKER_MAX_BACKOFF")
 	_ = v.BindEnv("worker_heartbeat_interval", "WORKER_HEARTBEAT_INTERVAL")
+	_ = v.BindEnv("worker_id", "WORKER_ID")
+	_ = v.BindEnv("worker_drain_timeout", "WORKER_DRAIN_TIMEOUT")
 	_ = v.BindEnv("runtime", "RUNTIME")
 	_ = v.BindEnv("runtime_workdir", "RUNTIME_WORKDIR")
 	_ = v.BindEnv("kubernetes_namespace", "KUBERNETES_NAMESPACE")

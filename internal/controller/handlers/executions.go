@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"jobplane/internal/controller/middleware"
+	"jobplane/internal/store"
 	"jobplane/pkg/api"
 	"log"
 	"net/http"
@@ -165,22 +166,42 @@ func (h *Handlers) InternalDequeue(w http.ResponseWriter, r *http.Request) {
 		req.Limit = 100
 	}
 
-	items, err := h.store.DequeueBatch(ctx, req.TenantIDs, req.Limit)
+	resp := api.DequeueResponse{Executions: []api.DequeuedExecution{}}
+
+	drain, ok := h.store.(store.DrainQueue)
+	if !ok || req.WorkerID == "" {
+		// Fallback for stores without drain support / legacy workers without an ID.
+		items, err := h.store.DequeueBatch(ctx, req.TenantIDs, req.Limit)
+		if err != nil {
+			log.Printf("Failed to dequeue executions: %v", err)
+			h.httpError(w, "Failed to dequeue executions", http.StatusInternalServerError)
+			return
+		}
+		for _, item := range items {
+			resp.Executions = append(resp.Executions, api.DequeuedExecution{
+				ExecutionID: item.ExecutionID,
+				Payload:     item.Payload,
+			})
+		}
+		h.respondJson(w, http.StatusOK, resp)
+		return
+	}
+
+	claims, err := drain.ClaimBatch(ctx, req.TenantIDs, req.Limit, req.WorkerID)
 	if err != nil {
-		// Log the actual error internally, but return a generic 500 to the worker
-		log.Printf("Failed to dequeue executions: %v", err)
+		log.Printf("Failed to claim executions: %v", err)
 		h.httpError(w, "Failed to dequeue executions", http.StatusInternalServerError)
 		return
 	}
 
-	resp := api.DequeueResponse{
-		Executions: make([]api.DequeuedExecution, 0, len(items)),
-	}
-
-	for _, item := range items {
+	for _, c := range claims {
 		resp.Executions = append(resp.Executions, api.DequeuedExecution{
-			ExecutionID: item.ExecutionID,
-			Payload:     item.Payload,
+			ExecutionID:       c.ExecutionID,
+			Payload:           c.Payload,
+			ClaimEpoch:        c.ClaimEpoch,
+			ClaimedBy:         c.ClaimedBy,
+			LastReleaseReason: c.LastReleaseReason,
+			LastClaimedBy:     c.LastClaimedBy,
 		})
 	}
 
@@ -189,25 +210,81 @@ func (h *Handlers) InternalDequeue(w http.ResponseWriter, r *http.Request) {
 
 // InternalHeartbeat handles PUT /internal/executions/{id}/heartbeat.
 // The worker calls this to say "I'm still working on it, don't give it to anyone else."
+// A heartbeat that no longer matches the row's owner is rejected with 409 so the
+// fenced-out worker can stop driving an execution it has lost.
 func (h *Handlers) InternalHeartbeat(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	executionIDStr := r.PathValue("id")
-	executionID, err := uuid.Parse(executionIDStr)
+	executionID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		h.httpError(w, "Invalid execution id", http.StatusBadRequest)
 		return
 	}
 
-	// Extend visibility by some time from now
+	var req api.HeartbeatRequest
+	// Body is optional: legacy workers send an empty heartbeat.
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
 	newVisibility := time.Now().Add(h.config.VisibilityExtension)
+
+	if drain, ok := h.store.(store.DrainQueue); ok && req.WorkerID != "" {
+		owned, err := drain.HeartbeatWithFence(ctx, nil, executionID, req.ClaimEpoch, req.WorkerID, newVisibility)
+		if err != nil {
+			h.httpError(w, "Failed to update heartbeat", http.StatusInternalServerError)
+			return
+		}
+		if !owned {
+			h.httpError(w, "Execution ownership lost", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 
 	if err := h.store.SetVisibleAfter(ctx, nil, executionID, newVisibility); err != nil {
 		h.httpError(w, "Failed to update heartbeat", http.StatusInternalServerError)
 		return
 	}
-
 	w.WriteHeader(http.StatusOK)
+}
+
+// InternalRelease handles POST /internal/executions/{id}/release.
+// A draining worker invokes this when an in-flight execution did not finish
+// within the drain window. The execution is made immediately reclaimable and is
+// explicitly NOT charged against the job's failure budget.
+func (h *Handlers) InternalRelease(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	executionID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		h.httpError(w, "Invalid execution id", http.StatusBadRequest)
+		return
+	}
+
+	var req api.ReleaseRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.httpError(w, "Invalid body", http.StatusBadRequest)
+		return
+	}
+
+	drain, ok := h.store.(store.DrainQueue)
+	if !ok {
+		h.httpError(w, "Drain not supported by store", http.StatusNotImplemented)
+		return
+	}
+
+	owned, err := drain.ReleaseForMaintenance(ctx, executionID, req.ClaimEpoch, req.WorkerID, req.RuntimeConfirmed)
+	if err != nil {
+		log.Printf("Failed to release execution %s: %v", executionID, err)
+		h.httpError(w, "Failed to release execution", http.StatusInternalServerError)
+		return
+	}
+	if !owned {
+		// A newer owner already holds it; nothing to release.
+		h.httpError(w, "Execution ownership lost", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // InternalUpdateResult handles PUT /internal/executions/{id}/result.
@@ -215,8 +292,7 @@ func (h *Handlers) InternalHeartbeat(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) InternalUpdateResult(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	executionIDStr := r.PathValue("id")
-	executionID, err := uuid.Parse(executionIDStr)
+	executionID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		h.httpError(w, "Invalid execution id", http.StatusBadRequest)
 		return
@@ -228,17 +304,36 @@ func (h *Handlers) InternalUpdateResult(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if req.ExitCode != nil && *req.ExitCode == 0 && req.Error == "" {
-		err := h.store.Complete(ctx, nil, executionID, 0, req.Result)
+	// Fenced path: reject results from a worker that has lost ownership rather
+	// than overwriting the current owner's state.
+	if drain, ok := h.store.(store.DrainQueue); ok && req.WorkerID != "" {
+		var owned bool
+		if req.ExitCode != nil && *req.ExitCode == 0 && req.Error == "" {
+			owned, err = drain.CompleteWithFence(ctx, nil, executionID, req.ClaimEpoch, req.WorkerID, 0, req.Result)
+		} else {
+			owned, err = drain.FailWithFence(ctx, nil, executionID, req.ClaimEpoch, req.WorkerID, req.ExitCode, req.Error)
+		}
 		if err != nil {
-			h.httpError(w, "Failed to mark complete", http.StatusInternalServerError)
+			log.Printf("Failed to record result for %s: %v", executionID, err)
+			h.httpError(w, "Failed to mark execution", http.StatusInternalServerError)
+			return
+		}
+		if !owned {
+			h.httpError(w, "Execution ownership lost", http.StatusConflict)
 			return
 		}
 	} else {
-		err := h.store.Fail(ctx, nil, executionID, req.ExitCode, req.Error)
-		if err != nil {
-			h.httpError(w, "Failed to mark failed", http.StatusInternalServerError)
-			return
+		// Legacy path (no worker identity).
+		if req.ExitCode != nil && *req.ExitCode == 0 && req.Error == "" {
+			if err := h.store.Complete(ctx, nil, executionID, 0, req.Result); err != nil {
+				h.httpError(w, "Failed to mark complete", http.StatusInternalServerError)
+				return
+			}
+		} else {
+			if err := h.store.Fail(ctx, nil, executionID, req.ExitCode, req.Error); err != nil {
+				h.httpError(w, "Failed to mark failed", http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 

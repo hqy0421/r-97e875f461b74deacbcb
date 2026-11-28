@@ -79,6 +79,20 @@ type mockStore struct {
 
 	dequeueBatchResp []store.QueueItem
 	dequeueBatchErr  error
+
+	// DrainQueue hooks
+	claimBatchResp                []store.Claim
+	claimBatchErr                 error
+	releaseOwned                  bool
+	releaseErr                    error
+	fenceCompleteOwned            bool
+	fenceFailOwned                bool
+	fenceErr                      error
+	heartbeatOwned                bool
+	heartbeatErr                  error
+	capturedReleaseEpoch          int64
+	capturedReleaseWorkerID       string
+	capturedReleaseRuntimeConfirm bool
 }
 
 func (m *mockStore) BeginTx(ctx context.Context) (store.Tx, error) {
@@ -184,4 +198,28 @@ func (m *mockStore) ListDLQ(ctx context.Context, tenantID uuid.UUID, limit, offs
 
 func (m *mockStore) RetryFromDLQ(ctx context.Context, executionID uuid.UUID) (uuid.UUID, error) {
 	return retryFromDLQResp, retryFromDLQErr
+}
+
+// DrainQueue implementation so the handlers exercise the fenced code paths.
+func (m *mockStore) ClaimBatch(ctx context.Context, tenantIDs []uuid.UUID, limit int, workerID string) ([]store.Claim, error) {
+	return m.claimBatchResp, m.claimBatchErr
+}
+
+func (m *mockStore) ReleaseForMaintenance(ctx context.Context, executionID uuid.UUID, claimEpoch int64, workerID string, runtimeConfirmed bool) (bool, error) {
+	m.capturedReleaseEpoch = claimEpoch
+	m.capturedReleaseWorkerID = workerID
+	m.capturedReleaseRuntimeConfirm = runtimeConfirmed
+	return m.releaseOwned, m.releaseErr
+}
+
+func (m *mockStore) CompleteWithFence(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, claimEpoch int64, workerID string, exitCode int, result json.RawMessage) (bool, error) {
+	return m.fenceCompleteOwned, m.fenceErr
+}
+
+func (m *mockStore) FailWithFence(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, claimEpoch int64, workerID string, exitCode *int, errMsg string) (bool, error) {
+	return m.fenceFailOwned, m.fenceErr
+}
+
+func (m *mockStore) HeartbeatWithFence(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, claimEpoch int64, workerID string, visibleAfter time.Time) (bool, error) {
+	return m.heartbeatOwned, m.heartbeatErr
 }

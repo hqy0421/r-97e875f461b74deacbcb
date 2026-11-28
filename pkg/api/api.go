@@ -96,6 +96,12 @@ type ExecutionResultRequest struct {
 	ExitCode *int            `json:"exit_code"`
 	Error    string          `json:"error"`
 	Result   json.RawMessage `json:"result"`
+
+	// Ownership fencing. The worker echoes the claim it received on dequeue so
+	// the controller can reject stale results from a worker that has been
+	// replaced by a newer owner.
+	WorkerID   string `json:"worker_id"`
+	ClaimEpoch int64  `json:"claim_epoch"`
 }
 
 // DequeueRequest represents the payload sent by a worker to claim new jobs.
@@ -106,12 +112,43 @@ type DequeueRequest struct {
 	// TenantIDs restricts the claimed jobs to specific tenants.
 	// If empty, the worker pulls jobs for all tenants.
 	TenantIDs []uuid.UUID `json:"tenant_ids,omitempty"`
+
+	// WorkerID identifies the claiming worker instance. It is stamped onto the
+	// claimed rows as their owner and must be echoed on later mutations.
+	WorkerID string `json:"worker_id"`
 }
 
 // DequeuedExecution represents a single claimed execution returned to the worker.
 type DequeuedExecution struct {
 	ExecutionID uuid.UUID       `json:"execution_id"`
 	Payload     json.RawMessage `json:"payload"` // Contains the store.Job and Trace context
+
+	// ClaimEpoch is the monotonic ownership token for this claim.
+	ClaimEpoch int64 `json:"claim_epoch"`
+	// ClaimedBy is the worker ID that now owns the execution.
+	ClaimedBy string `json:"claimed_by"`
+	// LastReleaseReason is "" on the first claim. Otherwise "MAINTENANCE" or
+	// "VISIBILITY_TIMEOUT", telling the worker why the previous owner released it.
+	LastReleaseReason string `json:"last_release_reason,omitempty"`
+	// LastClaimedBy identifies the previous owner (empty on the first claim).
+	LastClaimedBy string `json:"last_claimed_by,omitempty"`
+}
+
+// HeartbeatRequest carries the worker's ownership token on a heartbeat.
+type HeartbeatRequest struct {
+	WorkerID   string `json:"worker_id"`
+	ClaimEpoch int64  `json:"claim_epoch"`
+}
+
+// ReleaseRequest marks an in-flight execution as released during graceful drain.
+type ReleaseRequest struct {
+	WorkerID string `json:"worker_id"`
+	// ClaimEpoch fences the release against a newer owner.
+	ClaimEpoch int64 `json:"claim_epoch"`
+	// RuntimeConfirmed means the worker verified the runtime process/container
+	// has stopped. When false the execution is flagged RELEASING and the next
+	// owner must reclaim stale runtime resources first.
+	RuntimeConfirmed bool `json:"runtime_confirmed"`
 }
 
 // DequeueResponse is the payload returned by the Controller containing the claimed jobs.

@@ -69,6 +69,14 @@ worker:
   # -- Heartbeat interval during job execution
   heartbeatInterval: "2m"
 
+  # -- How long a worker waits for in-flight jobs to finish after SIGTERM before
+  # stopping and releasing them. Must be lower than terminationGracePeriodSeconds.
+  drainTimeout: "30s"
+
+  # -- Pod termination grace period (seconds). Must exceed drainTimeout so the
+  # kubelet does not SIGKILL the container before the drain window elapses.
+  terminationGracePeriodSeconds: 60
+
   # -- Runtime type: "docker" or "exec"
   runtime: "exec"
 

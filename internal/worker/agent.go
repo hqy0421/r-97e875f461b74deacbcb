@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"jobplane/internal/store"
@@ -37,7 +38,21 @@ type AgentConfig struct {
 	ControllerURL     string
 	MaxBackoff        time.Duration // Maximum backoff when queue is empty (default: 30s)
 	HeartbeatInterval time.Duration // Interval between heartbeat calls (default: 2m)
+	DrainTimeout      time.Duration // Max time to wait for in-flight jobs on SIGTERM (default: 30s)
 	SystemSecret      string
+}
+
+// inFlight tracks one execution owned by this agent so the drain path can stop
+// it and release its queue row deterministically.
+type inFlight struct {
+	executionID uuid.UUID
+	claimEpoch  int64
+	handle      runtime.Handle
+	// itemCtx is cancelled when the item must be interrupted (drain deadline or
+	// fence loss). processItem selects on it alongside its own exec timeout.
+	itemCtx    context.Context
+	cancelItem context.CancelFunc
+	stopped    atomic.Bool
 }
 
 // Agent is the main worker agent that runs the pull-loop for job execution.
@@ -47,6 +62,11 @@ type Agent struct {
 	tenantIDs  []uuid.UUID
 	httpClient *http.Client
 	done       chan struct{}
+
+	// inMu guards inFlight. The registry is the source of truth the drain path
+	// uses to tell which executions finished and which may still be running.
+	inMu     sync.Mutex
+	inFlight map[uuid.UUID]*inFlight
 }
 
 // Internal struct to unwrap payload
@@ -74,24 +94,64 @@ func New(rt runtime.Runtime, config AgentConfig, tenantIDs []uuid.UUID) *Agent {
 		config.HeartbeatInterval = 2 * time.Minute
 	}
 
+	if config.DrainTimeout <= 0 {
+		config.DrainTimeout = 30 * time.Second
+	}
+
+	// A stable identity is required for ownership fencing. Generate one when the
+	// deployment does not pin an ID.
+	if config.ID == "" {
+		config.ID = "worker-" + uuid.NewString()
+	}
+
 	// Ensure no trailing slash
 	if len(config.ControllerURL) > 0 && config.ControllerURL[len(config.ControllerURL)-1] == '/' {
 		config.ControllerURL = config.ControllerURL[:len(config.ControllerURL)-1]
 	}
 
 	return &Agent{
-		runtime:   rt,
-		config:    config,
-		tenantIDs: tenantIDs,
-		done:      make(chan struct{}),
-		httpClient: &http.Client{
-			Timeout: 5 * time.Second,
-		},
+		runtime:    rt,
+		config:     config,
+		tenantIDs:  tenantIDs,
+		done:       make(chan struct{}),
+		inFlight:   make(map[uuid.UUID]*inFlight),
+		httpClient: &http.Client{Timeout: 5 * time.Second},
 	}
 }
 
+// WorkerID returns the stable identity stamped on claimed queue rows.
+func (a *Agent) WorkerID() string {
+	return a.config.ID
+}
+
+func (a *Agent) registerInFlight(f *inFlight) {
+	a.inMu.Lock()
+	a.inFlight[f.executionID] = f
+	a.inMu.Unlock()
+}
+
+func (a *Agent) unregisterInFlight(id uuid.UUID) {
+	a.inMu.Lock()
+	delete(a.inFlight, id)
+	a.inMu.Unlock()
+}
+
+// snapshotInFlight returns a copy of the current in-flight registrations.
+func (a *Agent) snapshotInFlight() []*inFlight {
+	a.inMu.Lock()
+	defer a.inMu.Unlock()
+	out := make([]*inFlight, 0, len(a.inFlight))
+	for _, f := range a.inFlight {
+		out = append(out, f)
+	}
+	return out
+}
+
 // Run starts the main pull-loop. It blocks until the context is cancelled.
-// On SIGTERM, it stops dequeuing new work and allows in-flight executions to finish.
+// On SIGTERM it stops dequeuing new work immediately, then drains in-flight
+// executions for up to DrainTimeout. Jobs that finish in the window submit their
+// real result; jobs still running at the deadline are stopped and released for
+// reclaim without consuming the business failure budget.
 func (a *Agent) Run(ctx context.Context) error {
 	log.Printf("Agent %s starting with concurrency %d", a.config.ID, a.config.Concurrency)
 
@@ -120,16 +180,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("Context cancelled, waiting for running jobs to finish...")
-			wg.Wait()
-			close(a.done)
-			return ctx.Err()
+			return a.drain(ctx.Err())
 
 		case <-time.After(currentBackoff):
 			// Timer-based poll (with backoff)
 			triggerPoll()
 
 		case <-pollNow:
+			// Never start new work once shutdown has begun.
+			if ctx.Err() != nil {
+				continue
+			}
+
 			// Count available slots
 			availableSlots := a.config.Concurrency - len(sem)
 			if availableSlots <= 0 {
@@ -160,21 +222,87 @@ func (a *Agent) Run(ctx context.Context) error {
 				sem <- struct{}{}
 
 				wg.Add(1)
-				go func(execID uuid.UUID, payload json.RawMessage) {
+				go func(item api.DequeuedExecution) {
 					defer wg.Done()
 					defer func() {
 						<-sem
 						// Signal that a slot is now available - trigger immediate re-poll
 						triggerPoll()
 					}()
-					a.processItem(ctx, execID, payload)
-				}(item.ExecutionID, item.Payload)
+					a.processItem(ctx, item)
+				}(item)
 			}
 
 			// If we got jobs and there are still slots available, poll again immediately
 			if len(items) > 0 && len(items) < availableSlots {
 				triggerPoll()
 			}
+		}
+	}
+}
+
+// drain waits for in-flight executions to finish within DrainTimeout, then
+// interrupts and releases any that remain. It always closes a.done exactly once.
+func (a *Agent) drain(originErr error) error {
+	log.Printf("Agent %s draining in-flight executions (timeout %v)...", a.config.ID, a.config.DrainTimeout)
+
+	deadline := time.NewTimer(a.config.DrainTimeout)
+	defer deadline.Stop()
+
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+
+	for {
+		if len(a.snapshotInFlight()) == 0 {
+			log.Printf("Agent %s drain complete: all in-flight executions finished", a.config.ID)
+			close(a.done)
+			return originErr
+		}
+		select {
+		case <-deadline.C:
+			log.Printf("Agent %s drain deadline reached; interrupting remaining executions", a.config.ID)
+			a.interruptRemaining()
+			// interruptRemaining signals cancellation; processItem performs the
+			// runtime stop + maintenance release and removes itself from inFlight.
+			a.waitInflightEmpty(stuckReleaseCeiling)
+			close(a.done)
+			return originErr
+		case <-tick.C:
+		}
+	}
+}
+
+// stuckReleaseCeiling bounds how long shutdown waits after interrupting jobs for
+// their stop + release HTTP calls to complete. It is intentionally independent
+// of the heartbeat interval, which can be configured to a very large value.
+const stuckReleaseCeiling = 90 * time.Second
+
+// waitInflightEmpty blocks until the registry drains, with a hard ceiling so a
+// wedged runtime cannot prevent process exit.
+func (a *Agent) waitInflightEmpty(maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if len(a.snapshotInFlight()) == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if remaining := a.snapshotInFlight(); len(remaining) > 0 {
+		for _, f := range remaining {
+			log.Printf("WARNING: execution %s still registered after drain; releasing anyway", f.executionID)
+			_ = a.releaseForMaintenance(f, false)
+		}
+	}
+}
+
+// interruptRemaining cancels the per-item context of every still-registered
+// execution so its processItem loop unwinds, stops the runtime, and releases the
+// queue row for reclaim.
+func (a *Agent) interruptRemaining() {
+	for _, f := range a.snapshotInFlight() {
+		if f.stopped.CompareAndSwap(false, true) {
+			log.Printf("Interrupting execution %s at drain deadline", f.executionID)
+			f.cancelItem()
 		}
 	}
 }
@@ -191,6 +319,7 @@ func (a *Agent) fetchWork(ctx context.Context, limit int) ([]api.DequeuedExecuti
 	body := api.DequeueRequest{
 		Limit:     limit,
 		TenantIDs: a.tenantIDs,
+		WorkerID:  a.config.ID,
 	}
 	reqBody, _ := json.Marshal(body)
 
@@ -219,8 +348,17 @@ func (a *Agent) fetchWork(ctx context.Context, limit int) ([]api.DequeuedExecuti
 	return dequeueResponse.Executions, nil
 }
 
-// processItem processes a single execution that has already been dequeued.
-func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.RawMessage) {
+// processItem processes a single claimed execution.
+//
+// The item runs under two independent deadlines: the job's own execution timeout
+// and the worker's drain window (itemCtx). Neither is derived from the poll-loop
+// context, so SIGTERM alone does not kill a nearly-finished job. When itemCtx is
+// cancelled by the drain deadline the runtime is stopped and the queue row is
+// released for maintenance, which does not consume the business failure budget.
+func (a *Agent) processItem(loopCtx context.Context, item api.DequeuedExecution) {
+	execID := item.ExecutionID
+	payload := item.Payload
+
 	var wrapper executionPayload
 	var traceCtx context.Context
 
@@ -232,18 +370,18 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 
 		// Extract Trace Context
 		if wrapper.Trace != nil {
-			traceCtx = otel.GetTextMapPropagator().Extract(ctx, wrapper.Trace)
+			traceCtx = otel.GetTextMapPropagator().Extract(loopCtx, wrapper.Trace)
 		} else {
-			traceCtx = ctx
+			traceCtx = loopCtx
 		}
 	} else {
 		// Fallback: Try unmarshaling directly to Job (old format / backward compatibility)
 		if err := json.Unmarshal(payload, &jobDef); err != nil {
 			log.Printf("Failed to unmarshal job payload: %v", err)
-			a.sendResult(ctx, execID, nil, fmt.Sprintf("Invalid payload: %v", err))
+			a.sendResult(loopCtx, item, nil, fmt.Sprintf("Invalid payload: %v", err))
 			return
 		}
-		traceCtx = ctx
+		traceCtx = loopCtx
 	}
 
 	// Start Span
@@ -254,32 +392,27 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 		attribute.String("job.name", jobDef.Name),
 		attribute.String("job.image", jobDef.Image),
 		attribute.String("tenant.id", jobDef.TenantID.String()),
+		attribute.String("worker.id", a.config.ID),
+		attribute.Int64("claim.epoch", item.ClaimEpoch),
+		attribute.String("release.reason", item.LastReleaseReason),
 	), trace.WithSpanKind(trace.SpanKindConsumer))
 	defer span.End()
 
-	log.Printf("Processing execution %s", execID)
+	log.Printf("Processing execution %s (epoch %d, release=%q)", execID, item.ClaimEpoch, item.LastReleaseReason)
 
-	runtimeOpts := runtime.StartOptions{
-		Image:   jobDef.Image,
-		Command: jobDef.Command,
-		Env: map[string]string{
-			"JOBPLANE_EXECUTION_ID": execID.String(),
-			"JOBPLANE_JOB_ID":       jobDef.ID.String(),
-		},
-		Timeout: jobDef.DefaultTimeout,
+	// Per-item cancellation, independent of the poll context. itemCtx is the
+	// union of the job timeout and the drain deadline.
+	itemCtx, cancelItem := context.WithCancel(spanCtx)
+	defer cancelItem()
+
+	f := &inFlight{
+		executionID: execID,
+		claimEpoch:  item.ClaimEpoch,
+		itemCtx:     itemCtx,
+		cancelItem:  cancelItem,
 	}
-
-	// Determine timeout: use job's DefaultTimeout, or fall back to 30 minutes
-	timeout := 30 * time.Minute
-	if jobDef.DefaultTimeout > 0 {
-		timeout = time.Duration(jobDef.DefaultTimeout) * time.Second
-	}
-
-	// Create execution context with timeout.
-	// This is independent of the worker's poll context - we want the job
-	// to complete even if SIGTERM is received (graceful drain).
-	execContext, cancel := context.WithTimeout(spanCtx, timeout)
-	defer cancel()
+	a.registerInFlight(f)
+	defer a.unregisterInFlight(execID)
 
 	// Metric setup: use a pointer so deferred function captures the final status
 	meter := otel.Meter("jobplane-worker")
@@ -287,8 +420,9 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 		metric.WithDescription("Total executions completed"))
 	histogram, _ := meter.Float64Histogram("jobplane.worker.execution_duration_seconds",
 		metric.WithDescription("Duration of job execution in seconds"),
-		metric.WithUnit("s"),
-	)
+		metric.WithUnit("s"))
+	releasedCounter, _ := meter.Int64Counter("jobplane.executions.maintenance_released_total",
+		metric.WithDescription("Executions released for reclaim during graceful drain (not charged to failure budget)"))
 
 	// Status will be set before each return path
 	status := "failure" // default to failure, set to "success" on happy path
@@ -306,20 +440,70 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 		completedCounter.Add(context.Background(), 1, attrs)
 	}()
 
+	// If this execution was reclaimed after a previous owner, reap any stale
+	// runtime resources BEFORE starting a new one. This is the guard against two
+	// active workers driving the same execution concurrently. A failed reclaim is
+	// fatal to this attempt: starting now would risk double execution, so the row
+	// is handed back in RELEASING for another worker to retry the reclaim.
+	if item.LastReleaseReason != "" {
+		if err := a.reclaimStale(itemCtx, execID); err != nil {
+			log.Printf("Abandoning reclaim attempt for %s: %v", execID, err)
+			a.releaseForMaintenance(f, false)
+			status = "reclaim_failed"
+			return
+		}
+	}
+
+	runtimeOpts := runtime.StartOptions{
+		Image:   jobDef.Image,
+		Command: jobDef.Command,
+		Env: map[string]string{
+			"JOBPLANE_EXECUTION_ID": execID.String(),
+			"JOBPLANE_JOB_ID":       jobDef.ID.String(),
+		},
+		Timeout: jobDef.DefaultTimeout,
+	}
+
+	// Determine timeout: use job's DefaultTimeout, or fall back to 30 minutes
+	timeout := 30 * time.Minute
+	if jobDef.DefaultTimeout > 0 {
+		timeout = time.Duration(jobDef.DefaultTimeout) * time.Second
+	}
+
+	execContext, cancelTimeout := context.WithTimeout(itemCtx, timeout)
+	defer cancelTimeout()
+
 	// Start Runtime
 	handle, err := a.runtime.Start(execContext, runtimeOpts)
 	if err != nil {
+		// Cancellation during Start (drain deadline or fence loss) is not a
+		// business failure: no runtime ever ran, so do not charge the budget.
+		// Hand the row back for reclaim instead of posting a failure result.
+		if itemCtx.Err() != nil {
+			if loopCtx.Err() != nil {
+				if a.releaseForMaintenance(f, true) {
+					status = "maintenance_released"
+				}
+			} else {
+				log.Printf("Execution %s fenced out before runtime started", execID)
+				status = "fenced_out"
+			}
+			return
+		}
 		log.Printf("Failed to start runtime for %s: %v", execID, err)
-		a.sendResult(context.Background(), execID, nil, fmt.Sprintf("Failed to start runtime. %s", err.Error()))
+		a.sendResult(context.Background(), item, nil, fmt.Sprintf("Failed to start runtime. %s", err.Error()))
 		return // status already defaults to "failure"
 	}
+	f.handle = handle
 	// Cleanup
 	defer handle.Cleanup()
 
-	// Start heartbeat to refresh visibility timeout during execution
+	// Start heartbeat to refresh visibility timeout during execution.
+	// A 409 means this worker has been fenced out: cancel the item immediately so
+	// it cannot double-run alongside the new owner.
 	heartbeatCtx, cancelHeartbeat := context.WithCancel(context.Background())
 	defer cancelHeartbeat()
-	go a.runHeartbeat(heartbeatCtx, execID)
+	go a.runHeartbeat(heartbeatCtx, item, cancelItem)
 
 	// Using WaitGroup to track logs
 	var wg sync.WaitGroup
@@ -328,7 +512,7 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	// streaming logs
 	go func() {
 		defer wg.Done()
-		a.streamLogs(ctx, execID, handle)
+		a.streamLogs(itemCtx, execID, handle)
 	}()
 
 	// Wait for result
@@ -337,23 +521,45 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	// Wait for logs
 	wg.Wait()
 
+	// itemCtx is cancelled either by the drain deadline (worker shutdown) or by a
+	// 409 heartbeat (this worker has been fenced out). In both cases the runtime
+	// must be stopped and no business result may be submitted: the row already
+	// belongs to another owner or must be reclaimed without touching the budget.
+	if itemCtx.Err() != nil {
+		confirmed := a.stopAndConfirm(handle)
+		if loopCtx.Err() != nil {
+			// Graceful drain: make the row immediately reclaimable.
+			if a.releaseForMaintenance(f, confirmed) {
+				status = "maintenance_released"
+				releasedCounter.Add(context.Background(), 1, metric.WithAttributes(
+					attribute.String("tenant_id", jobDef.TenantID.String()),
+					attribute.String("job_name", jobDef.Name),
+				))
+			}
+		} else {
+			// Fence loss while the worker is otherwise healthy. The newer owner
+			// drives the execution; just stop the local runtime and stand down.
+			log.Printf("Execution %s fenced out; stopped local runtime without submitting a result", execID)
+			status = "fenced_out"
+		}
+		return
+	}
+
 	if err != nil {
 		span.RecordError(err)
-		// status already defaults to "failure"
 
-		// Check if this was a timeout
+		// Check if this was a job timeout (distinct from drain/fence cancellation)
 		if execContext.Err() == context.DeadlineExceeded {
 			log.Printf("Execution %s timed out after %v", execID, timeout)
-			// Forcefully stop the container
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stopCancel()
 			handle.Stop(stopCtx)
-			a.sendResult(context.Background(), execID, nil, fmt.Sprintf("Execution timed out after %v", timeout))
+			a.sendResult(context.Background(), item, nil, fmt.Sprintf("Execution timed out after %v", timeout))
 			return
 		}
 
 		log.Printf("Runtime waiting error for %s: %v", execID, err)
-		a.sendResult(context.Background(), execID, nil, fmt.Sprintf("Runtime waiting error: %v", err))
+		a.sendResult(context.Background(), item, nil, fmt.Sprintf("Runtime waiting error: %v", err))
 		return
 	}
 
@@ -362,7 +568,7 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	// Update Queue
 	if result.ExitCode == 0 {
 		log.Printf("Execution %s completed successfully", execID)
-		status = "success" // This will be captured by the deferred function
+		status = "success"
 
 		execResult, err := a.getResultFromFile(handle)
 		if err != nil {
@@ -370,7 +576,7 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 			// TODO: decide if this is a failure or not
 		}
 
-		a.sendResultWithResult(context.Background(), execID, &result.ExitCode, "", execResult)
+		a.sendResultWithResult(context.Background(), item, &result.ExitCode, "", execResult)
 	} else {
 		log.Printf("Execution %s failed with code %d", execID, result.ExitCode)
 		errorMessage := fmt.Sprintf("Exit code %d", result.ExitCode)
@@ -378,9 +584,62 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 			errorMessage = result.Error.Error()
 			span.RecordError(result.Error)
 		}
-		// status already defaults to "failure"
-		a.sendResult(context.Background(), execID, &result.ExitCode, errorMessage)
+		a.sendResult(context.Background(), item, &result.ExitCode, errorMessage)
 	}
+}
+
+// reclaimStale asks a ReclaimingRuntime to remove resources from a previous
+// attempt before starting. Only runtimes that opt in support this. A non-nil
+// error means starting a fresh runtime now would risk double execution.
+func (a *Agent) reclaimStale(ctx context.Context, execID uuid.UUID) error {
+	rr, ok := a.runtime.(runtime.ReclaimingRuntime)
+	if !ok {
+		log.Printf("Runtime does not support stale reclaim; relying on visibility fencing for %s", execID)
+		return nil
+	}
+	reclaimCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := rr.ReclaimStale(reclaimCtx, execID.String()); err != nil {
+		return fmt.Errorf("reclaim stale resources: %w", err)
+	}
+	return nil
+}
+
+// stopAndConfirm attempts to terminate the runtime and reports whether the stop
+// was confirmed. A confirmed stop lets the queue row return to PENDING; an
+// unconfirmed one stays RELEASING so the next owner reaps first.
+func (a *Agent) stopAndConfirm(handle runtime.Handle) bool {
+	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := handle.Stop(stopCtx); err != nil {
+		log.Printf("Runtime stop not confirmed: %v", err)
+		return false
+	}
+	return true
+}
+
+// releaseForMaintenance tells the controller the execution can be reclaimed
+// immediately without consuming the failure budget. Returns true when the
+// release was accepted (the worker still owned the row).
+func (a *Agent) releaseForMaintenance(f *inFlight, runtimeConfirmed bool) bool {
+	body, _ := json.Marshal(api.ReleaseRequest{
+		WorkerID:         a.config.ID,
+		ClaimEpoch:       f.claimEpoch,
+		RuntimeConfirmed: runtimeConfirmed,
+	})
+	url := fmt.Sprintf("%s/internal/executions/%s/release", a.config.ControllerURL, f.executionID)
+	resp, err := a.doWithRetry(context.Background(), http.MethodPost, url, body)
+	if err != nil {
+		log.Printf("Failed to release execution %s: %v", f.executionID, err)
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		log.Printf("Execution %s already owned by a newer worker; skip release", f.executionID)
+		return false
+	}
+	log.Printf("Released execution %s for maintenance reclaim (runtimeConfirmed=%v)", f.executionID, runtimeConfirmed)
+	return true
 }
 
 func (a *Agent) getResultFromFile(handle runtime.Handle) (json.RawMessage, error) {
@@ -411,17 +670,19 @@ func (a *Agent) getResultFromFile(handle runtime.Handle) (json.RawMessage, error
 	return execResult, nil
 }
 
-func (a *Agent) sendResult(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string) error {
-	return a.sendResultWithResult(ctx, executionID, exitCode, errMsg, nil)
+func (a *Agent) sendResult(ctx context.Context, item api.DequeuedExecution, exitCode *int, errMsg string) error {
+	return a.sendResultWithResult(ctx, item, exitCode, errMsg, nil)
 }
 
-func (a *Agent) sendResultWithResult(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string, result json.RawMessage) error {
-	url := fmt.Sprintf("%s/internal/executions/%s/result", a.config.ControllerURL, executionID)
+func (a *Agent) sendResultWithResult(ctx context.Context, item api.DequeuedExecution, exitCode *int, errMsg string, result json.RawMessage) error {
+	url := fmt.Sprintf("%s/internal/executions/%s/result", a.config.ControllerURL, item.ExecutionID)
 
 	body := api.ExecutionResultRequest{
-		ExitCode: exitCode,
-		Error:    errMsg,
-		Result:   result,
+		ExitCode:   exitCode,
+		Error:      errMsg,
+		Result:     result,
+		WorkerID:   a.config.ID,
+		ClaimEpoch: item.ClaimEpoch,
 	}
 	reqBody, _ := json.Marshal(body)
 	resp, err := a.doWithRetry(ctx, http.MethodPut, url, reqBody)
@@ -430,29 +691,46 @@ func (a *Agent) sendResultWithResult(ctx context.Context, executionID uuid.UUID,
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusConflict {
+		// Fenced out: a newer owner now drives this execution. Do not retry.
+		log.Printf("Result for %s rejected (ownership lost); aborting local attempt", item.ExecutionID)
+		return nil
+	}
+
 	return nil
 }
 
-// runHeartbeat refreshes the visibility timeout periodically while a job is executing.
-// This prevents long-running jobs from being picked up by another worker.
-func (a *Agent) runHeartbeat(ctx context.Context, execID uuid.UUID) {
+// runHeartbeat refreshes the visibility timeout periodically while a job is
+// executing, preventing another worker from claiming it. If the controller
+// replies 409 the worker has been fenced out, and onFenceLost is invoked so the
+// local attempt stops rather than double-running with the new owner.
+func (a *Agent) runHeartbeat(ctx context.Context, item api.DequeuedExecution, onFenceLost context.CancelFunc) {
 	ticker := time.NewTicker(a.config.HeartbeatInterval)
 	defer ticker.Stop()
 
-	url := fmt.Sprintf("%s/internal/executions/%s/heartbeat", a.config.ControllerURL, execID)
+	url := fmt.Sprintf("%s/internal/executions/%s/heartbeat", a.config.ControllerURL, item.ExecutionID)
+	body, _ := json.Marshal(api.HeartbeatRequest{
+		WorkerID:   a.config.ID,
+		ClaimEpoch: item.ClaimEpoch,
+	})
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Extend visibility timeout
-			resp, err := a.doWithRetry(ctx, http.MethodPut, url, nil)
+			resp, err := a.doWithRetry(ctx, http.MethodPut, url, body)
 			if err != nil {
-				log.Printf("CRITICAL: Heartbeat failed permanently for %s: %v", execID, err)
-			} else {
-				defer resp.Body.Close()
+				log.Printf("CRITICAL: Heartbeat failed permanently for %s: %v", item.ExecutionID, err)
+				continue
 			}
+			if resp.StatusCode == http.StatusConflict {
+				log.Printf("Heartbeat for %s rejected (ownership lost); cancelling local attempt", item.ExecutionID)
+				resp.Body.Close()
+				onFenceLost()
+				return
+			}
+			resp.Body.Close()
 		}
 	}
 }
@@ -615,6 +893,13 @@ func (a *Agent) doWithRetry(ctx context.Context, method, url string, body []byte
 			lastErr = fmt.Errorf("server returned retriable status %d", resp.StatusCode)
 			resp.Body.Close()
 			continue
+		}
+
+		// 409 Conflict signals an ownership-fence rejection. It is a definitive,
+		// non-retriable answer that callers (result/heartbeat/release) interpret,
+		// so return the response rather than collapsing it into an error.
+		if resp.StatusCode == http.StatusConflict {
+			return resp, nil
 		}
 
 		if resp.StatusCode >= 400 {
